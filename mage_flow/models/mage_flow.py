@@ -1,3 +1,4 @@
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -14,6 +15,7 @@ from .modules.mage_layers import (
     MageFlowEmbedRope,
     MageFlowTimestepProjEmbeddings,
     MageFlowTransformerBlock,
+    PackedLayout,
     RMSNorm,
 )
 from .modules.text_encoder import TextEncoder, qwen3_patch_forward
@@ -99,6 +101,7 @@ class MageFlow(nn.Module):
         img_cu_seqlens: Tensor | None = None,
         txt_cu_seqlens: Tensor | None = None,
         attention_kwargs: dict[str, Any] | None = None,
+        packed_layout: PackedLayout | None = None,
     ) -> Tensor:
         if img.ndim != 3 or txt.ndim != 3:
             raise ValueError("Input img and txt tensors must have 3 dimensions.")
@@ -118,6 +121,12 @@ class MageFlow(nn.Module):
         temb = temb + txt_vec
 
         attention_kwargs = attention_kwargs or {}
+        if packed_layout is not None and not self.training and not torch.is_grad_enabled():
+            attention_kwargs = {**attention_kwargs, "packed_layout": packed_layout}
+            if os.environ.get("MAGE_FLOW_OPT_B", "0") == "1" and img.dtype == torch.bfloat16:
+                attention_kwargs["fuse_modulation"] = True
+        else:
+            packed_layout = None
 
         for _index_block, block in enumerate(self.transformer_blocks):
             if self.training and self.checkpoint:
@@ -148,6 +157,7 @@ class MageFlow(nn.Module):
             img,
             temb,
             cu_seqlens=img_cu_seqlens,
+            sample_ids=packed_layout.img_sample_ids if packed_layout is not None else None,
         )
         img = self.proj_out(img)
         return img

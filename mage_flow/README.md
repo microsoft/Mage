@@ -300,6 +300,35 @@ img.save("single_edit_1024x1024.png")
 | `static_shift`                 | `6.0`                            | override the flow-matching sigma shift                                                                                                                                                           |
 | `prompt_template`              | `mage-flow` / `mage-flow-edit` | text-encoder prompt template                                                                                                                                                                     |
 
+### Experimental inference acceleration (opt-in)
+
+For single-request, text-to-image inference, the following flags enable request-level packed layout reuse, BF16 modulation/residual kernel fusion, and request-local FA2 screening decoder graphs. The graph path avoids the redundant packed-position check during single-token decoding.
+
+```bash
+export MAGE_FLOW_OPT_A=1
+export MAGE_FLOW_OPT_B=1
+export MAGE_FLOW_OPT_SCREENING=1
+```
+
+The screening graph is experimental and only selected for the tested single-request, unpadded BF16 configuration (PyTorch 2.13.0, Transformers 5.5.0, FlashAttention 2.8.3, SM 8.0 or 8.6, 36-layer Qwen3-VL text decoder with DynamicCache). Use one active request per model/process; concurrent execution has not been validated. Unsupported configurations use ordinary screening; execution errors still use the original fail-closed policy. Image-edit screening with reference images is unchanged. All flags default to disabled.
+
+To compare with the original FA2 path while checking exact logits, generated tokens, screening verdicts, DiT outputs, image pixels, and memory:
+
+```bash
+python -m mage_flow.bench_fa2_decoder_graph --original-baseline --default-stream --warmup 3 --repeats 10
+```
+
+Request-local graph capture and cleanup are included in the measured screening latency. For supported single-image requests, `MageFlowPipeline.generate` runs screening and image generation on one reusable CUDA stream (or the caller's existing non-default stream). No allocator flush is performed in normal inference.
+
+To compare steady-state memory and full-request latency without allocator flushing, run these in separate Python processes:
+
+```bash
+python -m mage_flow.bench_fa2_decoder_graph --warm-allocator original --warmup 3 --repeats 10
+python -m mage_flow.bench_fa2_decoder_graph --warm-allocator optimized --warmup 3 --repeats 10
+```
+
+Compare the reported image SHA256 values as well as peak allocated, peak reserved, and resident memory.
+
 ### CLI
 
 ```bash

@@ -618,9 +618,19 @@ class TextEncoder(nn.Module):
             pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else eos_id
 
             with _full_output_mode(hf), torch.no_grad():
-                out = hf.generate(
-                    **inputs, max_new_tokens=max_new_tokens, do_sample=False,
-                    pad_token_id=pad_id, eos_token_id=eos_id)
+                generate_kwargs = dict(max_new_tokens=max_new_tokens, do_sample=False,
+                                       pad_token_id=pad_id, eos_token_id=eos_id)
+                generate_screening = None
+                if os.environ.get("MAGE_FLOW_OPT_SCREENING", "0") == "1":
+                    try:
+                        from ._screening_graph import generate_screening
+                    except ImportError:
+                        # Optional FA2 graph dependencies are unavailable.
+                        pass
+                if generate_screening is None:
+                    out = hf.generate(**inputs, **generate_kwargs)
+                else:
+                    out = generate_screening(self, inputs, **generate_kwargs)
             gen = tokenizer.decode(
                 out[0, inputs.input_ids.shape[1]:], skip_special_tokens=True).strip()
 

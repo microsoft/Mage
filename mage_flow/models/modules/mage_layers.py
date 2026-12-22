@@ -1,4 +1,5 @@
 import math
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -333,6 +334,35 @@ class Attention(nn.Module):
         )
 
 
+@dataclass(frozen=True)
+class PackedLayout:
+    """Request-local metadata; never shares mutable state between requests."""
+    joint_cu_lens: Tensor
+    max_seqlen: int
+    total_tokens: int
+    img_sample_ids: Tensor
+    txt_sample_ids: Tensor
+    img_dest_indices: Tensor
+    txt_dest_indices: Tensor
+
+    @classmethod
+    def build(cls, img_cu, txt_cu, n_img: int, n_txt: int):
+        img_lens = img_cu[1:] - img_cu[:-1]
+        txt_lens = txt_cu[1:] - txt_cu[:-1]
+        joint_lens = img_lens + txt_lens
+        joint_cu = torch.cat((joint_lens.new_zeros(1),
+                              joint_lens.cumsum(0, dtype=torch.int32)))
+        samples = torch.arange(img_lens.numel(), device=img_cu.device)
+        img_ids = torch.repeat_interleave(samples, img_lens, output_size=n_img)
+        txt_ids = torch.repeat_interleave(samples, txt_lens, output_size=n_txt)
+        img_dest = (joint_cu[img_ids] + txt_lens[img_ids]
+                    + torch.arange(n_img, device=img_cu.device) - img_cu[img_ids])
+        txt_dest = (joint_cu[txt_ids] + torch.arange(n_txt, device=txt_cu.device)
+                    - txt_cu[txt_ids])
+        return cls(joint_cu, int(joint_lens.max().item()), n_img + n_txt,
+                   img_ids, txt_ids, img_dest, txt_dest)
+
+
 class MageDoubleStreamAttnProcessor:
     """
     Attention processor for the Mage double-stream architecture, matching DoubleStreamLayerMegatron logic. This processor
@@ -357,6 +387,7 @@ class MageDoubleStreamAttnProcessor:
         encoder_hidden_states: torch.FloatTensor = None,  # Text stream
         txt_cu_lens: torch.LongTensor = None,
         image_rotary_emb: torch.Tensor | None = None,
+        packed_layout: PackedLayout | None = None,
         **kwargs,
     ) -> torch.FloatTensor:
         if encoder_hidden_states is None:
@@ -426,57 +457,77 @@ class MageDoubleStreamAttnProcessor:
         # joint_key = torch.cat([txt_key, img_key], dim=1)
         # joint_value = torch.cat([txt_value, img_value], dim=1)
 
-        # Calculate lengths
-        img_lens = img_cu_lens[1:] - img_cu_lens[:-1]
-        txt_lens = txt_cu_lens[1:] - txt_cu_lens[:-1]
+        if packed_layout is None:
+            # Calculate lengths
+            img_lens = img_cu_lens[1:] - img_cu_lens[:-1]
+            txt_lens = txt_cu_lens[1:] - txt_cu_lens[:-1]
 
-        # Calculate joint cu_seqlens
-        joint_lens = txt_lens + img_lens
-        joint_cu_lens = torch.cat(
-            [
-                torch.zeros(1, dtype=torch.int32, device=joint_lens.device),
-                torch.cumsum(joint_lens, dim=0, dtype=torch.int32),
-            ],
-            dim=0,
-        )
+            # Calculate joint cu_seqlens
+            joint_lens = txt_lens + img_lens
+            joint_cu_lens = torch.cat(
+                [
+                    torch.zeros(1, dtype=torch.int32, device=joint_lens.device),
+                    torch.cumsum(joint_lens, dim=0, dtype=torch.int32),
+                ],
+                dim=0,
+            )
 
-        # logger.info(f"txt_lens: {txt_lens}, img_lens: {img_lens}")
-        # logger.info(f"joint_lens: {joint_lens}, joint_cu_lens: {joint_cu_lens}")
+            # logger.info(f"txt_lens: {txt_lens}, img_lens: {img_lens}")
+            # logger.info(f"joint_lens: {joint_lens}, joint_cu_lens: {joint_cu_lens}")
 
-        device = joint_lens.device
-        batch_size = len(txt_lens)
-        sample_indices = torch.arange(batch_size, device=device)
+            device = joint_lens.device
+            batch_size = len(txt_lens)
+            sample_indices = torch.arange(batch_size, device=device)
 
-        txt_sample_ids = torch.repeat_interleave(sample_indices, txt_lens)
-        img_sample_ids = torch.repeat_interleave(sample_indices, img_lens)
+            txt_sample_ids = torch.repeat_interleave(sample_indices, txt_lens)
+            img_sample_ids = torch.repeat_interleave(sample_indices, img_lens)
 
-        txt_intra_pos = torch.arange(txt_query.shape[0], device=device) - txt_cu_lens[txt_sample_ids]
-        img_intra_pos = torch.arange(img_query.shape[0], device=device) - img_cu_lens[img_sample_ids]
+            txt_intra_pos = torch.arange(txt_query.shape[0], device=device) - txt_cu_lens[txt_sample_ids]
+            img_intra_pos = torch.arange(img_query.shape[0], device=device) - img_cu_lens[img_sample_ids]
 
-        txt_dest_indices = joint_cu_lens[txt_sample_ids] + txt_intra_pos
-        img_dest_indices = joint_cu_lens[img_sample_ids] + txt_lens[img_sample_ids] + img_intra_pos
+            txt_dest_indices = joint_cu_lens[txt_sample_ids] + txt_intra_pos
+            img_dest_indices = joint_cu_lens[img_sample_ids] + txt_lens[img_sample_ids] + img_intra_pos
 
-        total_tokens = joint_cu_lens[-1]
-        joint_query = torch.empty((total_tokens, *txt_query.shape[1:]), dtype=txt_query.dtype, device=device)
-        joint_key = torch.empty((total_tokens, *txt_key.shape[1:]), dtype=txt_key.dtype, device=device)
-        joint_value = torch.empty((total_tokens, *txt_value.shape[1:]), dtype=txt_value.dtype, device=device)
+            total_tokens = joint_cu_lens[-1]
+            joint_query = torch.empty((total_tokens, *txt_query.shape[1:]), dtype=txt_query.dtype, device=device)
+            joint_key = torch.empty((total_tokens, *txt_key.shape[1:]), dtype=txt_key.dtype, device=device)
+            joint_value = torch.empty((total_tokens, *txt_value.shape[1:]), dtype=txt_value.dtype, device=device)
 
-        # logger.info(f"joint_query shape: {joint_query.shape}")
-        # logger.info(f"joint_key shape: {joint_key.shape}")
-        # logger.info(f"joint_value shape: {joint_value.shape}")
-        # logger.info(f"txt_dest_indices shape: {txt_dest_indices.shape}")
-        # logger.info(f"img_dest_indices shape: {img_dest_indices.shape}")
+            # logger.info(f"joint_query shape: {joint_query.shape}")
+            # logger.info(f"joint_key shape: {joint_key.shape}")
+            # logger.info(f"joint_value shape: {joint_value.shape}")
+            # logger.info(f"txt_dest_indices shape: {txt_dest_indices.shape}")
+            # logger.info(f"img_dest_indices shape: {img_dest_indices.shape}")
 
-        joint_query[txt_dest_indices] = txt_query
-        joint_query[img_dest_indices] = img_query
+            joint_query[txt_dest_indices] = txt_query
+            joint_query[img_dest_indices] = img_query
 
-        joint_key[txt_dest_indices] = txt_key
-        joint_key[img_dest_indices] = img_key
+            joint_key[txt_dest_indices] = txt_key
+            joint_key[img_dest_indices] = img_key
 
-        joint_value[txt_dest_indices] = txt_value
-        joint_value[img_dest_indices] = img_value
+            joint_value[txt_dest_indices] = txt_value
+            joint_value[img_dest_indices] = img_value
 
-        max_seqlen = joint_lens.max().item()
+            max_seqlen = joint_lens.max().item()
+        else:
+            joint_cu_lens = packed_layout.joint_cu_lens
+            max_seqlen = packed_layout.max_seqlen
+            txt_dest_indices = packed_layout.txt_dest_indices
+            img_dest_indices = packed_layout.img_dest_indices
+            if joint_cu_lens.numel() == 2:
+                # A single segment is already [text, image]; avoid scatter/gather.
+                joint_query = torch.cat((txt_query, img_query), dim=0)
+                joint_key = torch.cat((txt_key, img_key), dim=0)
+                joint_value = torch.cat((txt_value, img_value), dim=0)
+            else:
+                def pack(txt, img):
+                    joint = txt.new_empty((packed_layout.total_tokens, *txt.shape[1:]))
+                    joint[txt_dest_indices] = txt
+                    joint[img_dest_indices] = img
+                    return joint
+                joint_query = pack(txt_query, img_query)
+                joint_key = pack(txt_key, img_key)
+                joint_value = pack(txt_value, img_value)
         joint_attn_output = flash_attn_varlen_func(
             joint_query,
             joint_key,
@@ -490,8 +541,12 @@ class MageDoubleStreamAttnProcessor:
             causal=False,
         )
 
-        txt_attn_output = joint_attn_output[txt_dest_indices]
-        img_attn_output = joint_attn_output[img_dest_indices]
+        if packed_layout is not None and joint_cu_lens.numel() == 2:
+            txt_attn_output, img_attn_output = joint_attn_output.split(
+                (txt_query.shape[0], img_query.shape[0]), dim=0)
+        else:
+            txt_attn_output = joint_attn_output[txt_dest_indices]
+            img_attn_output = joint_attn_output[img_dest_indices]
 
         img_attn_output = img_attn_output.flatten(1, 2)  # (N, H, D) -> (N, H*D)
         img_attn_output = img_attn_output.to(joint_query.dtype)
@@ -556,16 +611,21 @@ class MageFlowTransformerBlock(nn.Module):
         self.txt_norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
         self.txt_mlp = FeedForward(dim=dim, dim_out=dim, activation_fn="gelu-approximate")
 
-    def _modulate(self, x, mod_params, cu_lens=None, seq_lens=None):
+    def _modulate(self, x, mod_params, cu_lens=None, seq_lens=None, sample_ids=None):
         """Apply modulation to input tensor"""
         shift, scale, gate = mod_params.chunk(3, dim=-1)
         if cu_lens is not None:
             assert x.shape[0] == 1, "x must be of shape (1, *) when cu_lens is not None"
             x_flattened = x.view(-1, x.shape[-1])
-            lengths = cu_lens[1:] - cu_lens[:-1]
-            shift_t = shift.repeat_interleave(lengths, dim=0)
-            scale_t = scale.repeat_interleave(lengths, dim=0)
-            gate_t = gate.repeat_interleave(lengths, dim=0)
+            if sample_ids is None:
+                lengths = cu_lens[1:] - cu_lens[:-1]
+                shift_t = shift.repeat_interleave(lengths, dim=0)
+                scale_t = scale.repeat_interleave(lengths, dim=0)
+                gate_t = gate.repeat_interleave(lengths, dim=0)
+            else:
+                shift_t = shift.index_select(0, sample_ids)
+                scale_t = scale.index_select(0, sample_ids)
+                gate_t = gate.index_select(0, sample_ids)
 
             x_flattened = x_flattened * (1 + scale_t) + shift_t
             x = x_flattened.view(x.shape)
@@ -592,6 +652,23 @@ class MageFlowTransformerBlock(nn.Module):
         # else:
         #     temb_img = temb_txt = temb
 
+        packed_layout = (joint_attention_kwargs or {}).get("packed_layout")
+        img_sample_ids = packed_layout.img_sample_ids if packed_layout is not None else None
+        txt_sample_ids = packed_layout.txt_sample_ids if packed_layout is not None else None
+        fuse = bool((joint_attention_kwargs or {}).get("fuse_modulation"))
+        if fuse:
+            from . import _fused_modulation as fused
+
+        def modulate(x, params, cu_lens, ids):
+            if fuse:
+                return fused.modulate(x, params, ids), None
+            return self._modulate(x, params, cu_lens=cu_lens, sample_ids=ids)
+
+        def residual(x, update, params, gate, ids):
+            if fuse:
+                return fused.residual(x, update, params, ids)
+            return x + gate * update
+
         img_mod_params = self.img_mod(temb)  # [B, 6*dim]
         txt_mod_params = self.txt_mod(temb)  # [B, 6*dim]
 
@@ -609,11 +686,11 @@ class MageFlowTransformerBlock(nn.Module):
 
         # Process image stream - norm1 + modulation
         img_normed = self.img_norm1(hidden_states)
-        img_modulated, img_gate1 = self._modulate(img_normed, img_mod1, cu_lens=img_cu_lens)
+        img_modulated, img_gate1 = modulate(img_normed, img_mod1, img_cu_lens, img_sample_ids)
 
         # Process text stream - norm1 + modulation
         txt_normed = self.txt_norm1(encoder_hidden_states)
-        txt_modulated, txt_gate1 = self._modulate(txt_normed, txt_mod1, cu_lens=txt_cu_lens)
+        txt_modulated, txt_gate1 = modulate(txt_normed, txt_mod1, txt_cu_lens, txt_sample_ids)
 
         # Use MageDoubleStreamAttnProcessor for joint attention computation
         # This directly implements the DoubleStreamLayerMegatron logic:
@@ -641,20 +718,20 @@ class MageFlowTransformerBlock(nn.Module):
         img_attn_output, txt_attn_output = attn_output
 
         # Apply attention gates and add residual (like in Megatron)
-        hidden_states = hidden_states + img_gate1 * img_attn_output
-        encoder_hidden_states = encoder_hidden_states + txt_gate1 * txt_attn_output
+        hidden_states = residual(hidden_states, img_attn_output, img_mod1, img_gate1, img_sample_ids)
+        encoder_hidden_states = residual(encoder_hidden_states, txt_attn_output, txt_mod1, txt_gate1, txt_sample_ids)
 
         # Process image stream - norm2 + MLP
         img_normed2 = self.img_norm2(hidden_states)
-        img_modulated2, img_gate2 = self._modulate(img_normed2, img_mod2, cu_lens=img_cu_lens)
+        img_modulated2, img_gate2 = modulate(img_normed2, img_mod2, img_cu_lens, img_sample_ids)
         img_mlp_output = self.img_mlp(img_modulated2)
-        hidden_states = hidden_states + img_gate2 * img_mlp_output
+        hidden_states = residual(hidden_states, img_mlp_output, img_mod2, img_gate2, img_sample_ids)
 
         # Process text stream - norm2 + MLP
         txt_normed2 = self.txt_norm2(encoder_hidden_states)
-        txt_modulated2, txt_gate2 = self._modulate(txt_normed2, txt_mod2, cu_lens=txt_cu_lens)
+        txt_modulated2, txt_gate2 = modulate(txt_normed2, txt_mod2, txt_cu_lens, txt_sample_ids)
         txt_mlp_output = self.txt_mlp(txt_modulated2)
-        encoder_hidden_states = encoder_hidden_states + txt_gate2 * txt_mlp_output
+        encoder_hidden_states = residual(encoder_hidden_states, txt_mlp_output, txt_mod2, txt_gate2, txt_sample_ids)
 
         # Clip to prevent overflow for fp16
         if encoder_hidden_states.dtype == torch.float16:
@@ -707,6 +784,7 @@ class AdaLayerNormContinuous(nn.Module):
     def forward(
         self, x: torch.Tensor, conditioning_embedding: torch.Tensor,
         cu_seqlens: torch.Tensor | None = None, seq_lens: torch.Tensor | None = None,
+        sample_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # convert back to the original dtype in case `conditioning_embedding`` is upcasted to float32 (needed for
         # hunyuanDiT)
@@ -718,8 +796,12 @@ class AdaLayerNormContinuous(nn.Module):
             sample_lens = cu_seqlens[1:] - cu_seqlens[:-1]
             flattened_x = x.view(-1, x.shape[-1])
             scale, shift = torch.chunk(emb, 2, dim=-1)
-            scale_t = torch.repeat_interleave(scale, sample_lens, dim=0)
-            shift_t = torch.repeat_interleave(shift, sample_lens, dim=0)
+            if sample_ids is None:
+                scale_t = torch.repeat_interleave(scale, sample_lens, dim=0)
+                shift_t = torch.repeat_interleave(shift, sample_lens, dim=0)
+            else:
+                scale_t = scale.index_select(0, sample_ids)
+                shift_t = shift.index_select(0, sample_ids)
             flattened_x = self.norm(flattened_x) * (1 + scale_t) + shift_t
             x = flattened_x.view(x.shape)
         return x

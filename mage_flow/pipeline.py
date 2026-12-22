@@ -26,6 +26,7 @@ from PIL import Image
 from diffusers import FlowMatchEulerDiscreteScheduler
 
 from .models.mage_flow import MageFlowModel, ModelConfig
+from .models.modules.mage_layers import PackedLayout
 from .models.utils import PROMPT_TEMPLATE, get_noise, unpack
 from .models.modules.mage_text import make_refusal_image
 from .models.modules.mage_latent import encode_noise, resolve_gs_key
@@ -142,6 +143,8 @@ def _build_pack_ctx(img_ids, img_cu, img_shapes, img_lens, txt, txt_cu, txt_mask
     na = len(img_lens)
     ctx = {
         "na": na, "cfg": cfg, "renorm": renormalization, "batch_cfg": batch_cfg,
+        "opt_a": os.environ.get("MAGE_FLOW_OPT_A", "0") == "1",
+        "packed_layouts": {},
         "has_neg": neg_txt is not None,
         "img_ids": img_ids, "img_cu": img_cu, "img_shapes": img_shapes,
         "img_max": int(max(img_lens)),
@@ -187,8 +190,17 @@ def _velocity(transformer, img, ctx, sigma):
 
     def _fwd(x, n, img_ids, img_cu, img_max, img_shapes, txt, txt_ids, txt_cu, txt_mask, txt_max, vec):
         t_vec = torch.full((n,), sigma, dtype=x.dtype, device=dev)
+        kwargs = {}
+        if ctx["opt_a"] and not transformer.training and not torch.is_grad_enabled():
+            # Each CFG branch has distinct cumulative lengths. Context is scoped
+            # to one request, so object identity is stable over denoising steps.
+            key = (id(img_cu), id(txt_cu))
+            layouts = ctx["packed_layouts"]
+            if key not in layouts:
+                layouts[key] = PackedLayout.build(img_cu, txt_cu, x.shape[1], txt.shape[1])
+            kwargs["packed_layout"] = layouts[key]
         return transformer(img=x, txt=txt, timesteps=t_vec, img_shapes=img_shapes,
-                           img_cu_seqlens=img_cu, txt_cu_seqlens=txt_cu)
+                           img_cu_seqlens=img_cu, txt_cu_seqlens=txt_cu, **kwargs)
 
     if not ctx["has_neg"]:
         return _fwd(img, na, ctx["img_ids"], ctx["img_cu"], ctx["img_max"], ctx["img_shapes"],
@@ -649,7 +661,7 @@ class MageFlowPipeline:
         self.device = device
 
     @classmethod
-    def from_pretrained(cls, repo_dir: str, device: str = "cuda"):
+    def from_pretrained(cls, repo_dir: str, device: str = "cuda", attn_type: str = "flash2"):
         """Load a Mage-Flow diffusers-style repo (``model_index.json`` +
         ``transformer/`` ``vae/`` ``scheduler/`` ``text_encoder/``).
 
@@ -657,12 +669,43 @@ class MageFlowPipeline:
         (e.g. ``"microsoft/Mage-Flow-4B"``), which is downloaded and cached
         automatically on first use.
         """
-        return cls(load_from_repo(repo_dir, device), device)
+        return cls(load_from_repo(repo_dir, device, attn_type=attn_type), device)
 
     def generate(self, prompts, **kw) -> list[Image.Image]:
         """Packed multi-resolution t2i. ``prompts`` is a list (or a single
         string); pass per-sample ``heights``/``widths``/``seeds`` as lists."""
         kw.setdefault("device", self.device)
+        # Share the screening stream with the rest of single-image inference.
+        # Separate streams retain separate allocator blocks/workspaces even
+        # once the request-local decoder graph has been released.
+        if (os.environ.get("MAGE_FLOW_OPT_SCREENING", "0") == "1"
+                and (isinstance(prompts, str)
+                     or (isinstance(prompts, (list, tuple)) and len(prompts) == 1))):
+            try:
+                from .models.modules._screening_graph import (
+                    eligible_screening_model, request_stream,
+                )
+            except ImportError:
+                pass
+            else:
+                encoder = self.model.txt_enc
+                hf = encoder.hf_module
+                device = next(hf.parameters()).device
+                requested = torch.device(kw["device"])
+                if (device.type == "cuda" and requested.type == "cuda"
+                        and device.index == (requested.index if requested.index is not None
+                                             else torch.cuda.current_device())):
+                    with torch.cuda.device(device):
+                        if eligible_screening_model(hf, device):
+                            current = torch.cuda.current_stream(device)
+                            if current == torch.cuda.default_stream(device):
+                                stream = request_stream(encoder, device)
+                                stream.wait_stream(current)
+                                try:
+                                    with torch.cuda.stream(stream):
+                                        return generate_images(self.model, prompts, **kw)
+                                finally:
+                                    current.wait_stream(stream)
         return generate_images(self.model, prompts, **kw)
 
     def edit(self, prompts, ref_images, **kw) -> list[Image.Image]:
@@ -710,7 +753,7 @@ def _resolve_repo_dir(repo_dir: str) -> str:
     return snapshot_download(repo_id=repo_dir)
 
 
-def load_from_repo(repo_dir: str, device: str = "cuda") -> MageFlowModel:
+def load_from_repo(repo_dir: str, device: str = "cuda", attn_type: str = "flash2") -> MageFlowModel:
     """Load a Mage-Flow diffusers-style repo (model_index.json + transformer/
     vae/ scheduler/). Transformer weights come from the bf16 safetensors;
     VAE + text encoder are built from the sources recorded in model_index.json.
@@ -739,6 +782,7 @@ def load_from_repo(repo_dir: str, device: str = "cuda") -> MageFlowModel:
         return p if os.path.isabs(p) else _safe_subpath(repo_dir, p)
 
     cfg = ModelConfig(
+        attn_type=attn_type,
         vae_path=_resolve(mi.get("_vae_source")),
         txt_enc_path=_resolve(mi.get("_text_encoder_path")),
         model_structure=structure,
